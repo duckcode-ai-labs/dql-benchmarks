@@ -1,0 +1,20 @@
+# The why-and-forecast benchmark's scorer and generator tests. They need no download,
+# no DuckDB and no network: the scorer tests use hand-written gold answers, and the
+# generator tests rebuild the generated cases only.
+name: why-forecast tests
+on:
+  push:
+    paths: ['why-forecast/**', 'lib/public.mjs', '.github/workflows/why-forecast.yml']
+  pull_request:
+    paths: ['why-forecast/**', 'lib/public.mjs', '.github/workflows/why-forecast.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+      - run: node --test why-forecast/tests/*.test.mjs

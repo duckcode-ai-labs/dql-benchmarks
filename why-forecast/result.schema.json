@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "why-forecast-result/1",
+  "title": "Why-and-forecast benchmark: one result (one case, one run)",
+  "description": "See RESULT-SHAPE.md. lib/result-shape.mjs is the check the scorer runs; where the two differ, the code decides.",
+  "type": "object",
+  "required": ["schema", "case_id", "arm", "run", "trust_label", "label_line", "sentence", "flags"],
+  "properties": {
+    "schema": { "const": "why-forecast-result/1" },
+    "case_id": { "type": "string", "minLength": 1 },
+    "arm": { "type": "string", "minLength": 1 },
+    "run": { "type": "integer", "minimum": 1 },
+    "trust_label": { "enum": ["certified", "from_metrics", "ai_generated", "not_in_data", null] },
+    "label_line": { "enum": ["exact_breakdown", "pattern_not_cause", "unusual_vs_history", "forecast_backtested", "baseline_forecast", null] },
+    "sentence": { "type": "string" },
+    "total_change": { "type": ["number", "null"] },
+    "segments": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["slice", "change"],
+        "properties": {
+          "slice": { "type": "object", "minProperties": 1, "additionalProperties": { "type": ["string", "number", "boolean"] } },
+          "change": { "type": "number" },
+          "share": { "type": ["number", "null"], "description": "change / total_change × 100" }
+        }
+      }
+    },
+    "breakdowns": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["dimension", "parts"],
+        "properties": {
+          "dimension": { "type": "string" },
+          "parts": { "type": "array", "items": { "type": "object", "required": ["change"], "properties": { "value": {}, "change": { "type": "number" } } } }
+        }
+      }
+    },
+    "split": {
+      "type": ["object", "null"],
+      "required": ["mix_share", "rate_share"],
+      "properties": {
+        "mix_share": { "type": "number" },
+        "rate_share": { "type": "number" },
+        "interaction_share": { "type": ["number", "null"] },
+        "convention": { "enum": ["prior_rate_mix", "current_rate_mix", "midpoint", null] }
+      }
+    },
+    "forecast": {
+      "type": ["object", "null"],
+      "required": ["level", "points"],
+      "properties": {
+        "level": { "type": "number" },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["value", "low", "high"],
+            "properties": {
+              "period": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+              "value": { "type": "number" },
+              "low": { "type": "number" },
+              "high": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "unusual": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["period"],
+        "properties": {
+          "period": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "kind": { "enum": ["spike", "level_shift", null] }
+        }
+      }
+    },
+    "flags": {
+      "type": "array",
+      "items": { "enum": ["spread_out", "offsetting", "simpsons_paradox", "incomplete_period", "seasonal_pattern", "renamed_member", "cause_not_in_data", "what_if_not_in_data", "too_little_history", "dimension_not_in_data", "recent_break"] }
+    },
+    "meta": { "type": "object" }
+  }
+}
