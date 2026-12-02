@@ -41,7 +41,7 @@ Writes `work/why-forecast/results/<arm>-<time>/<case>/run-<k>.json` (RESULT-SHAP
 
 | Arm | Command | Cost |
 |---|---|---|
-| ZLens engine | `ZLENS_SRC=<path to a ZLens checkout> node why-forecast/run.mjs --arm zlens-engine` | None. Loads ZLens's Research modules from the checkout (read only) and runs them on DuckDB. About 10 seconds for 5 runs of 80 cases. |
+| ZLens engine | `ZLENS_SRC=<path to a ZLens checkout> node why-forecast/run.mjs --arm zlens-engine` | None. Loads ZLens's Research modules from the checkout (read only) and runs them on DuckDB. About 10 seconds for 5 runs of 80 cases. Add `--advanced` for the ZLens app for Snowflake (its `advancedAnalytics` switch: breakdown checks, forecast, "unusual"; runners/README.md); about 40 seconds. |
 | Same model alone, with SQL | `ANTHROPIC_API_KEY=... node why-forecast/run.mjs --arm model-sql --allow-paid --model <id>` | Paid model calls: 400 conversations for 5 runs of 80 cases. Refuses to start without `--allow-paid`. |
 | Snowflake FORECAST | `node why-forecast/run.mjs --arm snowflake-forecast --emit-sql forecast.sql`, run the script in Snowflake, export `WF_FORECAST_RESULTS` as CSV, then `--arm snowflake-forecast --ingest <csv>` | Snowflake credits when the script runs (15 small models). |
 | Seasonal baseline | `node why-forecast/run.mjs --arm seasonal-baseline` | None. A yardstick for the forecast and unusual parts. |
