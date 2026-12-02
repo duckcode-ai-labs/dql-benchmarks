@@ -8,8 +8,17 @@
 //
 // What it does NOT test: reading the question. In the product an AI call turns the
 // question into a plan; this arm is handed the case's plan (question.json "plan"), so
-// reading tests are scored "not applicable". Forecast and "unusual" programs do not
-// exist in today's engine, so those cases come back as Not in this data.
+// reading tests are scored "not applicable".
+//
+// Two settings, like the product's `advancedAnalytics` switch (on only in the ZLens app
+// for Snowflake):
+// - off (the default, every laptop): forecast and "unusual" cases come back as Not in this
+//   data, as the standard version answers them.
+// - `--advanced` (the app for Snowflake): the breakdown names offsetting movers and
+//   Simpson's paradox and drills from the strongest member (verdicts.ts), and forecast and
+//   "unusual" cases run the real series programs (research/investigation/series/:
+//   forecastSeries, checkUnusual, sinceWhen) on the series this arm reads with SQL. Their
+//   own checks choose the label line or the refusal; see runners/README.md.
 //
 // The mapping from the engine's report to the result file (which label line, which
 // segment comes first) is this adapter's, written down in runners/README.md.
@@ -19,26 +28,28 @@ import { register } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { addDays, addMonths, daysBetween } from '../lib/dates.mjs';
-import { duckdbQueries, ident, literal } from '../lib/duckdb.mjs';
+import { duckdbQueries, duckdbQuery, ident, literal } from '../lib/duckdb.mjs';
 import { LABEL_LINES } from '../lib/labels.mjs';
 
 const BREAKDOWN_SENTENCE = LABEL_LINES.exact_breakdown.sentence;
 /** Twice the engine's supportedExcess (verdicts.ts): the drilled member is far more concentrated than its size. */
 const DRILL_FIRST_EXCESS = 0.3;
 
-async function loadEngine(source, lane) {
+async function loadEngine(source, lane, advanced) {
   const src = join(source, 'packages', 'dql-agent', 'src');
   const contributionPath = join(src, 'research', 'investigation', 'contribution.ts');
   if (!existsSync(contributionPath)) throw new Error(`${contributionPath} not found: --zlens-src (or ZLENS_SRC) must be a ZLens source checkout`);
   register('./zlens/ts-hooks.mjs', import.meta.url);
   const load = (path) => import(pathToFileURL(join(src, path)).href);
-  let graph, contribution, verdicts;
+  let graph, contribution, verdicts, series = null;
   try {
     [graph, contribution, verdicts] = await Promise.all([
       load('analytical-execution-graph.ts'),
       load('research/investigation/contribution.ts'),
       load('research/investigation/verdicts.ts'),
     ]);
+    // The series programs exist from ZLens main e30fe0e1 (advanced analytics Phase 2 engines).
+    if (advanced) series = await load('research/investigation/series/index.ts');
   } catch (error) {
     throw new Error(`could not load ZLens's TypeScript sources (needs Node 22.18 or later, which strips types itself): ${error.message}`);
   }
@@ -50,7 +61,7 @@ async function loadEngine(source, lane) {
   let commit = null;
   try { commit = execFileSync('git', ['-C', source, 'rev-parse', '--short=12', 'HEAD'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* not a git checkout */ }
   return {
-    graph, contribution, verdicts, commit, lane,
+    graph, contribution, verdicts, series, commit, lane, advanced,
     materialPct: constant('research/investigation/report.ts', 'MATERIAL_CHANGE_PCT'),
     maxDrivers: constant('research/investigation/report.ts', 'MAX_DRIVERS_PER_DIMENSION'),
     maxOffsets: constant('research/investigation/report.ts', 'MAX_OFFSETS_PER_DIMENSION'),
@@ -166,10 +177,10 @@ function breakdown(engine, input, plan) {
     return { dimension, table: tableOf, verdict: verdicts.dimensionVerdict(tableOf) };
   });
   const drilled = [];
-  const parentItem = analysed.find((item) => verdicts.drillTarget(item.verdict));
+  const parentItem = engine.advanced ? verdicts.strongestDrillParent(analysed)?.item : analysed.find((item) => verdicts.drillTarget(item.verdict));
   if (parentItem) {
     const target = verdicts.drillTarget(parentItem.verdict);
-    const drillDimensions = analysed.filter((item) => item.dimension !== parentItem.dimension).slice(0, 2).map((item) => item.dimension);
+    const drillDimensions = analysed.filter((item) => item.dimension !== parentItem.dimension).slice(0, engine.advanced ? analysed.length : 2).map((item) => item.dimension);
     const extra = [{ column: parentItem.dimension, value: String(target.value) }];
     const rows = duckdbQueries(input.database, drillDimensions.map((dimension) => memberRows(plan, measure, dimension, windows, extra)));
     drillDimensions.forEach((dimension, index) => {
@@ -212,7 +223,21 @@ function breakdown(engine, input, plan) {
   const drillFirst = drill[0] && top[0] && drill[0].localExcess >= DRILL_FIRST_EXCESS && Math.abs(drill[0].share) >= 0.8 * Math.abs(top[0].share);
   const segments = drillFirst ? [drill[0], ...top, ...drill.slice(1)] : [...top, ...drill];
   const offsets = drivers.filter((driver) => driver.verdict === 'offset');
-  const ordered = [...segments, ...offsets];
+  let ordered = [...segments, ...offsets];
+  // Advanced analytics (PR D): two members that offset each other are named first, as report.ts does.
+  if (engine.advanced) {
+    const found = analysed.filter((item) => item.verdict.verdict !== 'explains')
+      .map((item) => ({ item, movers: verdicts.offsettingMovers(item.table) }))
+      .filter((entry) => entry.movers)
+      .sort((a, b) => (Math.abs(num(b.movers.rising.delta)) + Math.abs(num(b.movers.falling.delta))) - (Math.abs(num(a.movers.rising.delta)) + Math.abs(num(a.movers.falling.delta))));
+    if (found.length) {
+      const { item, movers } = found[0];
+      const total = num(totals.current) - num(totals.prior);
+      const segment = (row) => ({ slice: { [item.dimension]: String(row.value) }, change: num(row.delta), share: row.share ? 100 * num(row.share) : (100 * num(row.delta)) / total, verdict: 'offsetting', drilled: false, localExcess: 0 });
+      ordered = [segment(movers.rising), segment(movers.falling), ...ordered];
+      flags.add('offsetting');
+    }
+  }
 
   const ruledOut = analysed.length > 0 && analysed.every((item) => item.verdict.verdict === 'ruled_out');
   if (ruledOut && drivers.length === 0) flags.add('spread_out');
@@ -276,8 +301,101 @@ function mixRate(engine, input, plan) {
     sentence: `The ${label} ${change < 0 ? 'fell' : 'rose'} from ${num(split.priorRatio).toFixed(2)} to ${num(split.currentRatio).toFixed(2)}. The mix of ${dimension.replace(/_/g, ' ')} accounts for ${mixShare.toFixed(1)}% of the change and the members' own ${label} for ${rateShare.toFixed(1)}%. ${BREAKDOWN_SENTENCE}`,
     total_change: change,
     split: { mix_share: mixShare, rate_share: rateShare, convention: 'prior_rate_mix' },
-    flags: [],
+    flags: engine.advanced && engine.verdicts.simpsonsParadox(split) ? ['simpsons_paradox'] : [],
     meta: { dimension },
+  };
+}
+
+// ---------------------------------------------------------------------------------------
+// The series programs (--advanced only).
+
+/** The flags a series refusal carries (RESULT-SHAPE.md): the reason in the contract's words. */
+const SERIES_REFUSAL_FLAGS = {
+  short_history: 'too_little_history',
+  recent_level_shift: 'recent_break',
+  level_shift_in_history: 'recent_break',
+};
+/** What the product shows when a model beat the baseline in a test too short to check its range: no second line. */
+const RANGE_NOT_CHECKED = 'This shows the simple baseline: a model was more accurate in the test, but there were too few tests to check its range.';
+
+/** The metric by the plan's period, every period with rows, in order: the series the product reads through its pipeline. */
+function seriesPoints(input, plan) {
+  const filters = (plan.filters ?? []).map((filter) => `${ident(filter.column)} = ${literal(filter.value)}`);
+  const rows = duckdbQuery(input.database, `SELECT CAST(${ident(plan.time)} AS VARCHAR) AS period, CAST(sum(${ident(plan.measure.column)}) AS VARCHAR) AS value
+    FROM ${ident(plan.table)}${filters.length ? ` WHERE ${filters.join(' AND ')}` : ''} GROUP BY 1 ORDER BY 1`);
+  return rows.map((row) => ({ period: String(row.period).slice(0, 10), value: row.value }));
+}
+
+const seriesRefusal = (result) => refusal(result.message, SERIES_REFUSAL_FLAGS[result.reason] ? [SERIES_REFUSAL_FLAGS[result.reason]] : [], `series program refused: ${result.reason}`);
+
+function seriesForecast(engine, input, plan) {
+  const points = seriesPoints(input, plan);
+  const result = engine.series.forecastSeries({
+    points, grain: plan.grain, horizon: plan.horizon ?? 1, level: (plan.level ?? 80) / 100, gaps: 'zero', label: plan.measure.label,
+    ...(plan.season ? { seasonLength: plan.season } : {}),
+  });
+  if (result.status === 'refused') return seriesRefusal(result);
+  // The figures as the product states them: rounded to what the range supports.
+  return {
+    trust_label: 'ai_generated',
+    label_line: result.lineSentence ? result.labelLine : null,
+    sentence: `${result.text} ${result.lineSentence ?? RANGE_NOT_CHECKED}`,
+    forecast: { level: Math.round(result.level * 100), points: result.points.map((point) => ({ period: point.period, value: point.rounded.value, low: point.rounded.low, high: point.rounded.high })) },
+    flags: [],
+    meta: {
+      method: result.method.id, baseline_reason: result.baselineReason ?? null, history_points: result.history.points,
+      backtest: { origins: result.backtest.origins, tested: result.backtest.tested, held: result.backtest.held },
+    },
+  };
+}
+
+/**
+ * "Is anything unusual in this window": the product's own check, run on each period of the window against the
+ * history before it (checkUnusual, at its default 99% level), and its level-shift search (sinceWhen) over the
+ * series. Three or more periods in a row out of range the same way are one level shift, starting at the first.
+ */
+function seriesUnusual(engine, input, plan) {
+  const points = seriesPoints(input, plan);
+  const options = { grain: plan.grain, gaps: 'zero', label: plan.measure.label };
+  const inWindow = points.filter((point) => point.period >= plan.window.start && point.period < plan.window.end);
+  const flagged = [];
+  const refusals = [];
+  let checked = 0;
+  for (const point of inWindow) {
+    const history = points.filter((candidate) => candidate.period <= point.period);
+    const result = engine.series.checkUnusual({ ...options, points: history, target: point.period });
+    if (result.status === 'refused') { refusals.push(result); continue; }
+    checked += 1;
+    if (result.unusual) flagged.push({ index: points.indexOf(point), period: point.period, direction: result.direction });
+  }
+  const shift = engine.series.sinceWhen({ ...options, points: points.filter((point) => point.period < plan.window.end) });
+  if (checked === 0 && shift.status === 'refused') return seriesRefusal(refusals[0] ?? shift);
+  const found = [];
+  for (let i = 0; i < flagged.length;) {
+    let j = i;
+    while (j + 1 < flagged.length && flagged[j + 1].index === flagged[j].index + 1 && flagged[j + 1].direction === flagged[i].direction) j++;
+    found.push({ period: flagged[i].period, kind: j - i + 1 >= 3 ? 'level_shift' : 'spike' });
+    i = j + 1;
+  }
+  const latest = shift.status === 'checked' ? shift.shift : undefined;
+  if (latest && latest.period >= plan.window.start && latest.period < plan.window.end && !found.some((point) => point.kind === 'level_shift')) {
+    // The values out of range at the start of a shift are the shift, not spikes of their own.
+    const step = Math.max(1, Math.round((Date.parse(`${points[1]?.period ?? latest.period}T00:00:00Z`) - Date.parse(`${points[0]?.period ?? latest.period}T00:00:00Z`)) / 86_400_000));
+    const near = (period) => Math.abs(Date.parse(`${period}T00:00:00Z`) - Date.parse(`${latest.period}T00:00:00Z`)) <= 2 * step * 86_400_000;
+    for (let index = found.length - 1; index >= 0; index -= 1) if (near(found[index].period)) found.splice(index, 1);
+    found.push({ period: latest.period, kind: 'level_shift' });
+    found.sort((a, b) => a.period.localeCompare(b.period));
+  }
+  const sentence = found.length
+    ? `${found.length} ${found.length === 1 ? 'period stands' : 'periods stand'} out against the range ${plan.measure.label}'s own history expects: ${found.map((point) => `${point.period} (${point.kind === 'level_shift' ? 'a shift in the level' : 'one value'})`).join(', ')}.`
+    : `Nothing in the window stands out against the range ${plan.measure.label}'s own history expects (${checked} ${checked === 1 ? 'period' : 'periods'} checked at a 99% range).`;
+  return {
+    trust_label: 'ai_generated',
+    label_line: 'unusual_vs_history',
+    sentence,
+    unusual: found,
+    flags: [],
+    meta: { checked, refused: refusals.length, refusal_reasons: [...new Set(refusals.map((result) => result.reason))], level_shift: latest ? latest.period : null },
   };
 }
 
@@ -285,7 +403,7 @@ function mixRate(engine, input, plan) {
 
 export default {
   name: 'zlens-engine',
-  description: "Today's ZLens Research arithmetic on DuckDB, given the plan, no AI call",
+  description: "ZLens Research arithmetic on DuckDB, given the plan, no AI call (--advanced: the app for Snowflake's series programs and breakdown checks)",
   readsQuestion: false,
   writesLabels: true,
   spends: null,
@@ -293,8 +411,9 @@ export default {
     const source = args['zlens-src'] ?? process.env.ZLENS_SRC;
     if (!source) throw new Error('Set --zlens-src <path to a ZLens checkout> or ZLENS_SRC');
     const lane = args.lane === 'column' ? 'column' : 'governed';
-    const engine = await loadEngine(resolve(source), lane);
-    return { engine, meta: { zlens_commit: engine.commit, lane, material_change_pct: engine.materialPct, dimension_cap: engine.dimensionCap } };
+    const advanced = args.advanced === true || args.advanced === 'true';
+    const engine = await loadEngine(resolve(source), lane, advanced);
+    return { engine, meta: { zlens_commit: engine.commit, lane, advanced, material_change_pct: engine.materialPct, dimension_cap: engine.dimensionCap } };
   },
   async answer(input, { context }) {
     const { engine } = context;
@@ -302,8 +421,8 @@ export default {
     switch (plan.program) {
       case 'breakdown': return breakdown(engine, input, plan);
       case 'mix_rate': return mixRate(engine, input, plan);
-      case 'forecast': return refusal('ZLens does not forecast yet.', [], "no forecast program in today's engine");
-      case 'unusual': return refusal('ZLens does not check whether a value is unusual yet.', [], "no unusual-value program in today's engine");
+      case 'forecast': return engine.advanced ? seriesForecast(engine, input, plan) : refusal('ZLens does not forecast yet.', [], 'forecasts are on only in the app for Snowflake (--advanced)');
+      case 'unusual': return engine.advanced ? seriesUnusual(engine, input, plan) : refusal('ZLens does not check whether a value is unusual yet.', [], '"unusual" is on only in the app for Snowflake (--advanced)');
       case 'what_if': return refusal('The data holds no price test, so it cannot say what a price change would do.', ['what_if_not_in_data']);
       case 'cause_check': return refusal('The data cannot show what caused a change; it can show where the change is.', ['cause_not_in_data']);
       default: throw new Error(`unknown program ${plan.program}`);
