@@ -36,3 +36,13 @@ Each writer saw only a copy of the warehouse and a format specification (for set
 Downloaded data, built projects and warehouses, run stores, model logs and Python environments
 (`work/`, `data/`, `.venv*/`, see `.gitignore`). Sealed question files and their reports are ignored
 explicitly until their release.
+
+## Why-and-forecast benchmark (`why-forecast/`)
+
+Fetched by `why-forecast/scripts/download.sh` into `data/why-forecast/` and not redistributed. Full details, the changes we make, and what was considered and left out: [why-forecast/SOURCES.md](../why-forecast/SOURCES.md).
+
+| Source | Licence | Used for |
+|---|---|---|
+| [UCI Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii) (Chen, 2019, doi:10.24432/C5CG6D) | CC BY 4.0 ("This dataset is licensed under a Creative Commons Attribution 4.0 International (CC BY 4.0) license.") | 23 cases: planted changes in copies of real four-week windows, the December 2011 incomplete month, a short product history |
+| Generated (seeded, `why-forecast/lib/`) | Apache-2.0, with the code | 57 cases |
+| [Iowa Liquor Sales](https://data.iowa.gov/catalog/dataset/1051) (Iowa Department of Revenue) | CC BY | Planned (real weekly forecast series); the bulk export was empty on 2 December 2026 |
