@@ -350,13 +350,30 @@ function seriesForecast(engine, input, plan) {
 }
 
 /**
- * "Is anything unusual in this window": the product's own check, run on each period of the window against the
- * history before it (checkUnusual, at its default 99% level), and its level-shift search (sinceWhen) over the
- * series. Three or more periods in a row out of range the same way are one level shift, starting at the first.
+ * "Is anything unusual in this window": the product's own window scan (scanUnusualWindow), when the ZLens checkout
+ * has it: every period of the window against the range its own history expects, corrected for the number of periods
+ * checked (Benjamini-Hochberg), and one shift test over the series. An older checkout without it falls back to
+ * checking each period on its own at 99%, with no correction (as the first wave 2 run did).
  */
 function seriesUnusual(engine, input, plan) {
   const points = seriesPoints(input, plan);
   const options = { grain: plan.grain, gaps: 'zero', label: plan.measure.label };
+  if (typeof engine.series.scanUnusualWindow === 'function') {
+    const scan = engine.series.scanUnusualWindow({ ...options, points, from: plan.window.start, to: plan.window.end });
+    if (scan.status === 'refused') return seriesRefusal(scan);
+    const found = [
+      ...scan.standOut.map((point) => ({ period: point.period, kind: 'spike' })),
+      ...(scan.shift ? [{ period: scan.shift.period, kind: 'level_shift' }] : []),
+    ].sort((a, b) => a.period.localeCompare(b.period));
+    return {
+      trust_label: 'ai_generated',
+      label_line: 'unusual_vs_history',
+      sentence: scan.text,
+      unusual: found,
+      flags: [],
+      meta: { scanned: scan.scanned, not_checked: scan.notChecked, false_finding_rate: scan.falseFindingRate, level_shift: scan.shift ? scan.shift.period : null, level_wanders: Boolean(scan.levelWanders), corrected: true },
+    };
+  }
   const inWindow = points.filter((point) => point.period >= plan.window.start && point.period < plan.window.end);
   const flagged = [];
   const refusals = [];
@@ -379,7 +396,6 @@ function seriesUnusual(engine, input, plan) {
   }
   const latest = shift.status === 'checked' ? shift.shift : undefined;
   if (latest && latest.period >= plan.window.start && latest.period < plan.window.end && !found.some((point) => point.kind === 'level_shift')) {
-    // The values out of range at the start of a shift are the shift, not spikes of their own.
     const step = Math.max(1, Math.round((Date.parse(`${points[1]?.period ?? latest.period}T00:00:00Z`) - Date.parse(`${points[0]?.period ?? latest.period}T00:00:00Z`)) / 86_400_000));
     const near = (period) => Math.abs(Date.parse(`${period}T00:00:00Z`) - Date.parse(`${latest.period}T00:00:00Z`)) <= 2 * step * 86_400_000;
     for (let index = found.length - 1; index >= 0; index -= 1) if (near(found[index].period)) found.splice(index, 1);
@@ -395,7 +411,7 @@ function seriesUnusual(engine, input, plan) {
     sentence,
     unusual: found,
     flags: [],
-    meta: { checked, refused: refusals.length, refusal_reasons: [...new Set(refusals.map((result) => result.reason))], level_shift: latest ? latest.period : null },
+    meta: { checked, refused: refusals.length, refusal_reasons: [...new Set(refusals.map((result) => result.reason))], level_shift: latest ? latest.period : null, corrected: false },
   };
 }
 
